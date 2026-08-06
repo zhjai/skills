@@ -1,0 +1,12 @@
+# approved_lessons/index.yaml — summary-first index of REVIEWED, promoted lessons.
+#
+# Empty here means empty on purpose: no lesson is authority until a human promotes it.
+# Written by `lessonbook promote`, which stamps who decided and when. The worker does not
+# hand-edit this file; `resume-context` reads it and loads full lesson files only as needed.
+#
+#   lessonbook status                     # what is pending
+#   lessonbook promote 7 12               # promote exactly these
+#   lessonbook promote --where 'seen>=3'  # a predicate is a decision too
+#   lessonbook unpromote 7                # undo
+
+lessons: []

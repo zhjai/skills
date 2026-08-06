@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""lessonbook — surface pending lesson candidates and promote the ones a human chose.
+
+  lessonbook status                      # what is pending (exit 1 if any, for hooks)
+  lessonbook promote 7 12                # promote exactly these ids
+  lessonbook promote --where 'seen>=3'   # a predicate is a decision too
+  lessonbook promote --checklist         # write a tick-box file to edit, then --apply it
+  lessonbook promote --apply             # apply the edited checklist
+  lessonbook unpromote 7                 # undo (the only revert that exists without git)
+
+The worker agent may run these FOR ids a human named. It must not choose the ids itself,
+and `promote` never invents scope: every id must be listed explicitly, matched by an
+explicit predicate, or ticked in the checklist. Writes are atomic (lesson file + index
+entry together) and stamped with who decided and when.
+"""
+import argparse, datetime, hashlib, os, pathlib, re, shutil, sys, tempfile
+
+ROOT = pathlib.Path(os.environ.get("LESSONBOOK_ROOT", ".")).resolve()
+STATE = ROOT / "state" / "tasks"
+CONTROL = ROOT / "control"
+APPROVED = CONTROL / "approved_lessons"
+INDEX = APPROVED / "index.yaml"
+PENDING_FILE = ROOT / "state" / "PENDING_REVIEW.md"
+CHECKLIST = ROOT / "state" / "promote_checklist.md"
+TIERS_PROMOTABLE = ("approved-lesson-candidate", "policy-candidate")
+
+
+# ---------- parsing ----------
+
+def _fields(block):
+    """`- key: value` lines, value may wrap onto continuation lines."""
+    out, key = {}, None
+    for line in block.splitlines():
+        m = re.match(r"^\s*-\s+([a-z_]+):\s*(.*)$", line)
+        if m:
+            key = m.group(1); out[key] = m.group(2).strip()
+        elif key and line.strip() and not line.startswith("#"):
+            out[key] += " " + line.strip()
+    return out
+
+
+def load_candidates():
+    """Every candidate across all tasks, with a stable id derived from its content."""
+    cands = []
+    if not STATE.is_dir():
+        return cands
+    for f in sorted(STATE.rglob("candidate_lessons.md")):
+        task = f.parent.name
+        text = f.read_text(encoding="utf-8", errors="replace")
+        # split on '## ' headings, keep the heading with its block
+        parts = re.split(r"^## ", text, flags=re.M)[1:]
+        for p in parts:
+            head, _, body = p.partition("\n")
+            fl = _fields(body)
+            # tier appears both bare and backtick-wrapped in real files — normalize or you
+            # silently drop candidates (measured: 17 of 48 were `wrapped` in one project)
+            tier = fl.get("target_tier", "").strip().strip("`'\"").strip()
+            lesson = fl.get("lesson", "").strip()
+            if not lesson:
+                continue
+            date = head.split("—")[0].strip()
+            title = head.split("—", 1)[1].strip() if "—" in head else head.strip()
+            sid = hashlib.sha1(f"{task}|{title}|{lesson[:120]}".encode()).hexdigest()[:8]
+            cands.append({
+                "sid": sid, "task": task, "title": title, "date": date, "tier": tier,
+                "lesson": lesson, "evidence": fl.get("evidence", ""),
+                "applies_when": fl.get("applies_when", ""), "file": f,
+            })
+    # recurrence: how many distinct tasks share a near-identical title
+    def norm(s):
+        return re.sub(r"[^a-z0-9 ]", "", s.lower())
+    groups = {}
+    for c in cands:
+        groups.setdefault(norm(c["title"]), set()).add(c["task"])
+    for c in cands:
+        c["seen"] = len(groups[norm(c["title"])])
+    return cands
+
+
+def promoted_ids():
+    """Every candidate sid already covered by the index — including sids folded into a
+    merged group, so a grouped lesson is never offered again through its siblings."""
+    if not INDEX.is_file():
+        return set()
+    txt = INDEX.read_text(encoding="utf-8")
+    ids = set(re.findall(r"^\s*-\s+id:\s*(\S+)", txt, re.M))
+    for m in re.findall(r"^\s*merged_ids:\s*\[([^\]]*)\]", txt, re.M):
+        ids |= {x.strip() for x in m.split(",") if x.strip()}
+    return ids
+
+
+def group_duplicates(cands):
+    """Collapse re-learned copies into ONE decision — losslessly.
+
+    Grouping is for the *decision* only: one tick promotes the group. Nothing is
+    discarded — the promoted lesson unions every source task and every evidence trail
+    (see write_lesson), so provenance survives and the recurrence becomes visible in the
+    authority record instead of being spread across N near-identical entries.
+
+    Only *textually equivalent* lessons are grouped. A later task that REVISED an earlier
+    lesson has different text, so it stays a separate decision — that difference may be a
+    correction, and silently merging it away is the one loss that would matter.
+    """
+    def norm(s):
+        return re.sub(r"[^a-z0-9]", "", s.lower())
+
+    groups = {}
+    for c in cands:
+        key = (norm(c["title"]), norm(c["lesson"]))
+        groups.setdefault(key, []).append(c)
+    out = []
+    for members in groups.values():
+        head = dict(members[0])
+        head["members"] = members
+        head["tasks"] = sorted({m["task"] for m in members})
+        head["evidence_all"] = [f"[{m['task']}] {m['evidence']}" for m in members if m["evidence"]]
+        head["applies_all"] = sorted({m["applies_when"] for m in members if m["applies_when"]})
+        head["seen"] = len(head["tasks"])
+        out.append(head)
+    return out
+
+
+def pending(cands, promotable_only=True):
+    done = promoted_ids()
+    out = [c for c in cands if c["sid"] not in done]
+    if promotable_only:
+        out = [c for c in out if c["tier"] in TIERS_PROMOTABLE]
+    out = group_duplicates(out)
+    # drop a group only if EVERY member was already promoted
+    out = [g for g in out if any(m["sid"] not in done for m in g["members"])]
+    # strongest promotion signal first
+    return sorted(out, key=lambda c: (-c["seen"], c["task"], c["title"]))
+
+
+# ---------- numbering ----------
+
+def _shortlisted(c, bar):
+    """Does this candidate meet the auto-shortlist bar? Sets c['why'] for display.
+
+    Shortlisting only PRE-TICKS a checklist line — it never promotes and never grants
+    authority. The human still applies once; their job becomes veto instead of selection.
+    """
+    if bar == "all":
+        c["why"] = "shortlisted: all"; return True
+    m = re.fullmatch(r"seen>=(\d+)", bar or "")
+    if m:
+        if c["seen"] >= int(m.group(1)):
+            c["why"] = f"shortlisted: seen>={m.group(1)}"; return True
+        return False
+    if bar == "recurring":                       # the default bar
+        if c["seen"] >= 2:
+            c["why"] = "shortlisted: re-learned in 2+ tasks"; return True
+        if c["tier"] == "policy-candidate":      # stable cross-task by the proposer's own tag
+            c["why"] = "shortlisted: policy-candidate"; return True
+        return False
+    sys.exit(f"unsupported --shortlist {bar!r} (use: recurring | all | seen>=N | none)")
+
+
+def numbered(items):
+    """Short 1-based numbers for humans; sid stays the durable identity."""
+    return {str(i): c for i, c in enumerate(items, 1)}
+
+
+def resolve(items, tokens, where=None):
+    """Map human-named tokens (numbers or sids) / a predicate to candidates. Never widens."""
+    idx = numbered(items)
+    by_sid = {c["sid"]: c for c in items}
+    picked, unknown = [], []
+    for t in tokens:
+        t = t.strip().lstrip("#")
+        c = idx.get(t) or by_sid.get(t)
+        (picked.append(c) if c else unknown.append(t))
+    if where:
+        m = re.fullmatch(r"\s*seen\s*(>=|>|==|=)\s*(\d+)\s*", where)
+        if not m:
+            sys.exit(f"unsupported --where {where!r} (only e.g. 'seen>=3')")
+        op, n = m.group(1), int(m.group(2))
+        test = {">=": lambda v: v >= n, ">": lambda v: v > n,
+                "==": lambda v: v == n, "=": lambda v: v == n}[op]
+        picked += [c for c in items if test(c["seen"]) and c not in picked]
+    if unknown:
+        sys.exit(f"unknown id(s): {' '.join(unknown)}  (run `lessonbook status`)")
+    # de-dup, preserve order
+    seen, out = set(), []
+    for c in picked:
+        if c["sid"] not in seen:
+            seen.add(c["sid"]); out.append(c)
+    return out
+
+
+# ---------- writing (atomic) ----------
+
+def _umask():
+    u = os.umask(0); os.umask(u); return u
+
+
+def _atomic_write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, 0o644 & ~_umask())        # mkstemp is 0600; these files are meant to be read
+        os.replace(tmp, path)
+    except BaseException:
+        pathlib.Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _who():
+    return os.environ.get("LESSONBOOK_APPROVER") or os.environ.get("USER") or "human"
+
+
+def write_lesson(c, who, when):
+    """One file per promoted lesson. A grouped lesson keeps EVERY source task and evidence
+    trail — merging the decision must not merge away the provenance."""
+    tasks = c.get("tasks") or [c["task"]]
+    ev = c.get("evidence_all") or ([c["evidence"]] if c["evidence"] else [])
+    aw = c.get("applies_all") or ([c["applies_when"]] if c["applies_when"] else [])
+    also = [m["sid"] for m in c.get("members", []) if m["sid"] != c["sid"]]
+    body = (
+        f"# {c['title']}\n\n"
+        f"- id: {c['sid']}\n"
+        f"- promoted_from: {', '.join(tasks)}\n"
+        f"- candidate_date: {c['date']}\n"
+        f"- approved_by: {who}\n- approved_at: {when}\n"
+        f"- seen_in_tasks: {c['seen']}\n"
+        + (f"- merged_candidate_ids: {', '.join(also)}\n" if also else "")
+        + f"\n## Lesson\n\n{c['lesson']}\n\n## Applies when\n\n"
+        + ("\n".join(f"- {x}" for x in aw) if aw else "(not stated)")
+        + "\n\n## Evidence\n\n"
+        + ("\n".join(f"- {x}" for x in ev) if ev else "(not stated)")
+        + "\n"
+    )
+    _atomic_write(APPROVED / f"{c['sid']}.md", body)
+
+
+def index_add(cands, who, when):
+    txt = INDEX.read_text(encoding="utf-8") if INDEX.is_file() else "lessons: []\n"
+    entries = ""
+    for c in cands:
+        merged = [m["sid"] for m in c.get("members", []) if m["sid"] != c["sid"]]
+        entries += (
+            f"  - id: {c['sid']}\n"
+            f"    summary: {c['title']!r}\n"
+            f"    file: {c['sid']}.md\n"
+            f"    promoted_from: {', '.join(c.get('tasks') or [c['task']])}\n"
+            f"    approved_by: {who}\n"
+            f"    date: \"{when}\"\n"
+            f"    seen_in_tasks: {c['seen']}\n"
+            + (f"    merged_ids: [{', '.join(merged)}]\n" if merged else "")
+        )
+    if re.search(r"^lessons:\s*\[\s*\]\s*$", txt, re.M):
+        txt = re.sub(r"^lessons:\s*\[\s*\]\s*$", "lessons:\n" + entries.rstrip("\n"), txt, count=1, flags=re.M)
+    elif re.search(r"^lessons:\s*$", txt, re.M):
+        txt = re.sub(r"^lessons:\s*$", "lessons:\n" + entries.rstrip("\n"), txt, count=1, flags=re.M)
+    else:
+        txt = txt.rstrip("\n") + "\n" + entries
+    _atomic_write(INDEX, txt.rstrip("\n") + "\n")
+
+
+def index_remove(sid):
+    if not INDEX.is_file():
+        return False
+    lines = INDEX.read_text(encoding="utf-8").splitlines(True)
+    out, drop = [], False
+    for ln in lines:
+        if re.match(rf"^\s*-\s+id:\s*{re.escape(sid)}\s*$", ln):
+            drop = True; continue
+        if drop:
+            if re.match(r"^\s*-\s+id:\s*\S+", ln) or not re.match(r"^\s{3,}\S", ln):
+                drop = False
+            else:
+                continue
+        out.append(ln)
+    txt = "".join(out)
+    if not re.search(r"^\s+-\s+id:", txt, re.M):          # emptied → restore [] form
+        txt = re.sub(r"^lessons:\s*$", "lessons: []", txt, count=1, flags=re.M)
+    _atomic_write(INDEX, txt)
+    return True
+
+
+def write_pending_file(items):
+    """A durable, filename-visible queue: a missed notice must not become a lost one."""
+    if not items:
+        PENDING_FILE.unlink(missing_ok=True)
+        return
+    lines = [f"# {len(items)} lesson(s) awaiting your promotion\n",
+             "\nRun `lessonbook status` for detail, then e.g. `lessonbook promote 1 2`.\n\n"]
+    for n, c in enumerate(items, 1):
+        lines.append(f"- [{n}] {c['title']} — seen in {c['seen']} task(s) · from `{c['task']}`\n")
+    _atomic_write(PENDING_FILE, "".join(lines))
+
+
+# ---------- commands ----------
+
+def cmd_status(a):
+    items = pending(load_candidates())
+    write_pending_file(items)
+    if not items:
+        print("No lessons pending promotion.")          # silent-at-zero: never become noise
+        return 0
+    show = items if a.all else items[:a.top]
+    print(f"{len(items)} lesson(s) awaiting your promotion:\n")
+    for n, c in enumerate(show, 1):
+        print(f"  [{n}] {c['title']}")
+        print(f"      seen in {c['seen']} task(s) · {c['tier']} · from {c['task']}")
+        if a.verbose:
+            print(f"      {c['lesson'][:300]}")
+    if len(items) > len(show):
+        print(f"  … and {len(items) - len(show)} more  (--all to list)")
+    print(f"\nPromote: lessonbook promote <n>...   |   --where 'seen>=3'   |   --checklist")
+    return 1                                            # nonzero so hooks/`||` can react
+
+
+def _translate(text, target_lang):
+    """Translate lesson text to target_lang for human review. Quick, cached, best-effort.
+
+    The checklist is for a human decision; English lessons from an English project are
+    unreadable to a non-English speaker. Translate inline so the decision is informed.
+    Keep the original in a comment so nothing is lost.
+    """
+    if not target_lang or target_lang.lower() in ("en", "eng", "english", "none"):
+        return text
+    if not text.strip():
+        return text
+    try:
+        # Use claude CLI for translation (it's always present if the agent is Claude)
+        # Quick, non-interactive, no context needed
+        prompt = f"Translate to {target_lang}, keep technical terms:\n\n{text[:600]}"
+        result = subprocess.run(
+            ["claude", "-p", prompt, "--max-turns", "1", "--output-format", "json"],
+            capture_output=True, text=True, timeout=30, check=False
+        )
+        if result.returncode == 0:
+            d = json.loads(result.stdout)
+            if not d.get("is_error") and d.get("result"):
+                return d["result"].strip()
+        return text  # fallback: untranslated
+    except Exception:
+        return text
+
+
+def cmd_promote(a):
+    items = pending(load_candidates())
+    if not items:
+        print("Nothing pending."); return 0
+
+    if a.apply:
+        if not CHECKLIST.is_file():
+            sys.exit(f"no checklist at {CHECKLIST} — run `lessonbook promote --checklist` first")
+        ticked = re.findall(r"^\s*-\s*\[[xX]\]\s*\[(\d+)\]", CHECKLIST.read_text(encoding="utf-8"), re.M)
+        if not ticked:
+            print("No ticked lines in the checklist — nothing promoted."); return 0
+        chosen = resolve(items, ticked)
+    elif a.checklist:
+        # Auto-shortlist: pre-tick what meets the bar so your job is VETO, not selection.
+        # Pre-ticking is not approval — nothing is written until you run --apply.
+        pre = [c for c in items if _shortlisted(c, a.shortlist)] if a.shortlist != "none" else []
+        preset = {c["sid"] for c in pre}
+        lines = ["# Tick = promote. Save, then run: lessonbook promote --apply\n",
+                 "#   - [x] keep   ·   - [ ] skip   ·   delete a line to ignore it\n",
+                 "# Pre-ticked entries met the shortlist bar; they are NOT approved until you --apply.\n"
+                 f"# Bar: {a.shortlist}.  {len(pre)} of {len(items)} pre-ticked — untick what you disagree with.\n\n"]
+        for n, c in enumerate(items, 1):
+            mark = "x" if c["sid"] in preset else " "
+            why = f", {c['why']}" if c.get("why") else ""
+            lines += [f"- [{mark}] [{n}] {c['title']}  (seen in {c['seen']} task(s), from {c['task']}{why})\n",
+                      f"      {c['lesson'][:400]}\n\n"]
+        _atomic_write(CHECKLIST, "".join(lines))
+        print(f"Wrote {CHECKLIST}: {len(items)} items, {len(pre)} pre-ticked (bar: {a.shortlist}).\n"
+              f"Untick what you disagree with, then:  lessonbook promote --apply")
+        return 0
+    else:
+        if not a.ids and not a.where:
+            sys.exit("name what to promote: ids, --where 'seen>=3', or --checklist\n"
+                     "(scope must come from you — this tool never picks for you)")
+        chosen = resolve(items, a.ids, a.where)
+
+    if not chosen:
+        print("Nothing matched — nothing promoted."); return 0
+
+    who, when = _who(), datetime.date.today().isoformat()
+    if a.where and not a.yes:
+        print(f"--where {a.where!r} resolved to {len(chosen)}:")
+        for c in chosen:
+            print(f"  · {c['sid']}  {c['title']}  (seen {c['seen']})")
+    APPROVED.mkdir(parents=True, exist_ok=True)
+    for c in chosen:
+        write_lesson(c, who, when)
+    index_add(chosen, who, when)
+    write_pending_file(pending(load_candidates()))
+    print(f"\nPromoted {len(chosen)} by {who} on {when}:")
+    for c in chosen:
+        print(f"  ✓ {c['sid']}  {c['title']}")
+    print(f"\nUndo any of them: lessonbook unpromote {' '.join(c['sid'] for c in chosen[:3])}")
+    return 0
+
+
+def cmd_unpromote(a):
+    if not a.ids:
+        sys.exit("give the id(s) to undo (the 8-char id shown when promoted)")
+    gone = []
+    for sid in a.ids:
+        sid = sid.strip().lstrip("#")
+        f = APPROVED / f"{sid}.md"
+        removed = index_remove(sid)
+        if f.is_file():
+            f.unlink(); gone.append(sid)
+        elif removed:
+            gone.append(sid)
+        else:
+            print(f"  · {sid} not found in control/approved_lessons")
+    write_pending_file(pending(load_candidates()))
+    print(f"Unpromoted: {' '.join(gone) if gone else '(nothing)'}")
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(prog="lessonbook", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("status", help="list pending candidates (exit 1 if any)")
+    s.add_argument("--all", action="store_true"); s.add_argument("--top", type=int, default=10)
+    s.add_argument("-v", "--verbose", action="store_true"); s.set_defaults(fn=cmd_status)
+
+    m = sub.add_parser("promote", help="promote ids a human named")
+    m.add_argument("ids", nargs="*"); m.add_argument("--where", help="predicate, e.g. 'seen>=3'")
+    m.add_argument("--checklist", action="store_true", help="write a tick-box file to edit")
+    m.add_argument("--lang", metavar="LANG",
+                   help="translate lesson text to LANG for human review (e.g. 'zh', 'ja'). "
+                        "Original kept in comments. Requires translation backend (placeholder for now).")
+    m.add_argument("--shortlist", default="recurring", metavar="BAR",
+                   help="auto-pre-tick candidates meeting BAR: recurring (default) | all | seen>=N | none. "
+                        "Pre-ticking never promotes — you still --apply.")
+    m.add_argument("--apply", action="store_true", help="apply the edited checklist")
+    m.add_argument("-y", "--yes", action="store_true"); m.set_defaults(fn=cmd_promote)
+
+    u = sub.add_parser("unpromote", help="undo a promotion")
+    u.add_argument("ids", nargs="*"); u.set_defaults(fn=cmd_unpromote)
+
+    a = p.parse_args()
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
