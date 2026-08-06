@@ -22,6 +22,7 @@ APPROVED = CONTROL / "approved_lessons"
 INDEX = APPROVED / "index.yaml"
 PENDING_FILE = ROOT / "state" / "PENDING_REVIEW.md"
 CHECKLIST = ROOT / "state" / "promote_checklist.md"
+DEFERRED = ROOT / "state" / "deferred_lessons.md"   # state/, not control/: passing grants nothing
 TIERS_PROMOTABLE = ("approved-lesson-candidate", "policy-candidate")
 
 
@@ -77,6 +78,58 @@ def load_candidates():
     return cands
 
 
+def deferred():
+    """Candidates you passed on — id -> (date, note).
+
+    Deferral is NOT rejection: these stay in the pending queue, because a lesson that
+    looked like a one-off can earn promotion later (e.g. once it recurs in more tasks).
+    All this does is mark them so a re-review can tell "not yet decided" from
+    "looked at, passed for now" — and show what has changed since you passed.
+    """
+    out = {}
+    if not DEFERRED.is_file():
+        return out
+    for m in re.finditer(r"^-\s+(\w{8})\s+·\s+seen=(\d+)\s+·\s+(\S+)(?:\s+·\s+(.*))?$",
+                         DEFERRED.read_text(encoding="utf-8"), re.M):
+        out[m.group(1)] = {"seen_when_deferred": int(m.group(2)),
+                           "date": m.group(3), "note": (m.group(4) or "").strip()}
+    return out
+
+
+def defer_add(cands, when, note=""):
+    head = ("# Deferred candidates\n\n"
+            "Reviewed and passed on for now — still pending, NOT rejected. A lesson here can\n"
+            "still be promoted later; `seen=` records how many tasks it spanned when you passed,\n"
+            "so a re-review can tell you it has recurred since. `lessonbook undefer <id>` clears\n"
+            "the mark.\n\n")
+    txt = DEFERRED.read_text(encoding="utf-8") if DEFERRED.is_file() else head
+    have = set(deferred())
+    for c in cands:
+        if c["sid"] in have:
+            continue
+        txt += (f"- {c['sid']} · seen={c['seen']} · {when}"
+                + (f" · {note}" if note else "") + f"\n    {c['title']}\n")
+    _atomic_write(DEFERRED, txt)
+
+
+def defer_remove(sid):
+    if not DEFERRED.is_file():
+        return False
+    lines, out, drop, hit = DEFERRED.read_text(encoding="utf-8").splitlines(True), [], False, False
+    for ln in lines:
+        if re.match(rf"^-\s+{re.escape(sid)}\b", ln):
+            drop, hit = True, True
+            continue
+        if drop:
+            if ln.startswith("    "):
+                continue
+            drop = False
+        out.append(ln)
+    if hit:
+        _atomic_write(DEFERRED, "".join(out))
+    return hit
+
+
 def promoted_ids():
     """Every candidate sid already covered by the index — including sids folded into a
     merged group, so a grouped lesson is never offered again through its siblings."""
@@ -128,8 +181,16 @@ def pending(cands, promotable_only=True):
     out = group_duplicates(out)
     # drop a group only if EVERY member was already promoted
     out = [g for g in out if any(m["sid"] not in done for m in g["members"])]
-    # strongest promotion signal first
-    return sorted(out, key=lambda c: (-c["seen"], c["task"], c["title"]))
+    # annotate (never remove) previously-deferred ones, and flag those that recurred since
+    dfr = deferred()
+    for g in out:
+        d = dfr.get(g["sid"]) or next((dfr[m["sid"]] for m in g["members"] if m["sid"] in dfr), None)
+        if d:
+            g["deferred"] = d
+            g["recurred"] = g["seen"] > d["seen_when_deferred"]
+    # strongest signal first; a deferred item that recurred outranks a plain deferral
+    return sorted(out, key=lambda c: (-c["seen"], bool(c.get("deferred")) and not c.get("recurred"),
+                                      c["task"], c["title"]))
 
 
 # ---------- numbering ----------
@@ -300,10 +361,20 @@ def cmd_status(a):
     if not items:
         print("No lessons pending promotion.")          # silent-at-zero: never become noise
         return 0
+    dfr_n = sum(1 for c in items if c.get("deferred"))
+    back = [c for c in items if c.get("recurred")]
     show = items if a.all else items[:a.top]
-    print(f"{len(items)} lesson(s) awaiting your promotion:\n")
+    head = f"{len(items)} lesson(s) awaiting your promotion"
+    if dfr_n:
+        head += f" ({dfr_n} you passed on before)"
+    print(head + ":\n")
     for n, c in enumerate(show, 1):
-        print(f"  [{n}] {c['title']}")
+        mark = ""
+        if c.get("recurred"):
+            mark = f"  ← passed {c['deferred']['date']} at seen={c['deferred']['seen_when_deferred']}, now {c['seen']}"
+        elif c.get("deferred"):
+            mark = f"  (passed {c['deferred']['date']})"
+        print(f"  [{n}] {c['title']}{mark}")
         print(f"      seen in {c['seen']} task(s) · {c['tier']} · from {c['task']}")
         if a.verbose:
             print(f"      {c['lesson'][:300]}")
@@ -349,9 +420,16 @@ def cmd_promote(a):
     if a.apply:
         if not CHECKLIST.is_file():
             sys.exit(f"no checklist at {CHECKLIST} — run `lessonbook promote --checklist` first")
-        ticked = re.findall(r"^\s*-\s*\[[xX]\]\s*\[(\d+)\]", CHECKLIST.read_text(encoding="utf-8"), re.M)
+        body = CHECKLIST.read_text(encoding="utf-8")
+        ticked = re.findall(r"^\s*-\s*\[[xX]\]\s*\[(\d+)\]", body, re.M)
+        passed = re.findall(r"^\s*-\s*\[\s*\]\s*\[(\d+)\]", body, re.M)
+        # An unticked line you looked at is "passed for now", not rejected: it STAYS pending,
+        # just marked, so a later recurrence can bring it back to your attention.
+        if passed:
+            defer_add(resolve(items, passed), datetime.date.today().isoformat(), a.note or "")
+            print(f"Marked {len(passed)} as passed-for-now (still pending): {DEFERRED}")
         if not ticked:
-            print("No ticked lines in the checklist — nothing promoted."); return 0
+            print("No ticked lines — nothing promoted."); return 0
         chosen = resolve(items, ticked)
     elif a.checklist:
         # Auto-shortlist: pre-tick what meets the bar so your job is VETO, not selection.
@@ -416,6 +494,27 @@ def cmd_unpromote(a):
     return 0
 
 
+def cmd_defer(a):
+    """Pass on candidates without removing them from the queue."""
+    items = pending(load_candidates())
+    if not a.ids:
+        sys.exit("give the number(s) or id(s) to pass on (see `lessonbook status`)")
+    chosen = resolve(items, a.ids)
+    defer_add(chosen, datetime.date.today().isoformat(), a.note)
+    print(f"Passed on {len(chosen)} for now (still pending, will resurface if they recur):")
+    for c in chosen:
+        print(f"  · {c['sid']}  {c['title']}")
+    return 0
+
+
+def cmd_undefer(a):
+    if not a.ids:
+        sys.exit("give the id(s) whose passed-for-now mark to clear")
+    cleared = [s for s in (x.strip().lstrip("#") for x in a.ids) if defer_remove(s)]
+    print(f"Cleared: {' '.join(cleared) if cleared else '(nothing matched)'}")
+    return 0
+
+
 def main():
     p = argparse.ArgumentParser(prog="lessonbook", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -435,10 +534,19 @@ def main():
                    help="auto-pre-tick candidates meeting BAR: recurring (default) | all | seen>=N | none. "
                         "Pre-ticking never promotes — you still --apply.")
     m.add_argument("--apply", action="store_true", help="apply the edited checklist")
-    m.add_argument("-y", "--yes", action="store_true"); m.set_defaults(fn=cmd_promote)
+    m.add_argument("-y", "--yes", action="store_true")
+    m.add_argument("--note", default="", help="reason recorded for items you passed on")
+    m.set_defaults(fn=cmd_promote)
 
     u = sub.add_parser("unpromote", help="undo a promotion")
     u.add_argument("ids", nargs="*"); u.set_defaults(fn=cmd_unpromote)
+
+    d = sub.add_parser("defer", help="pass on for now (stays pending, just marked)")
+    d.add_argument("ids", nargs="*"); d.add_argument("--note", default="")
+    d.set_defaults(fn=cmd_defer)
+
+    ud = sub.add_parser("undefer", help="clear the passed-for-now mark")
+    ud.add_argument("ids", nargs="*"); ud.set_defaults(fn=cmd_undefer)
 
     a = p.parse_args()
     return a.fn(a)

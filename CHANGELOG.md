@@ -16,7 +16,7 @@ every skill was a dangling path and nothing installed. Copying is what makes
 | Skill | Version | Source | Commit |
 |---|---|---|---|
 | `agent-arena` | 0.2.6 | [agent-arena](https://github.com/zhjai/agent-arena) | `f31c2a9` |
-| `lesson-propose` | 0.5.1 | [agent-lessonbook](https://github.com/zhjai/agent-lessonbook) | `41b23a5` |
+| `lesson-propose` | 0.6.0 | [agent-lessonbook](https://github.com/zhjai/agent-lessonbook) | `d0673f0` |
 | `resume-context` | 0.5.0 | [agent-lessonbook](https://github.com/zhjai/agent-lessonbook) | `41b23a5` |
 | `correction-capture` | 0.3.1 | [agent-lessonbook](https://github.com/zhjai/agent-lessonbook) | `41b23a5` |
 | `grill-me` | — | [agent-lessonbook](https://github.com/zhjai/agent-lessonbook) | `41b23a5` |

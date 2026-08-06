@@ -3,7 +3,7 @@ name: lesson-propose
 description: Use at task wrap-up, after a mistake, or on a postmortem to turn the correction journal into review PROPOSALS — classify each candidate by target tier and write it up without self-approving. Use when wrapping up or when a correction should persist. The worker proposes, a human chooses. Never hand-write control/; use the bundled scripts/lessonbook (promote / unpromote / status) and scripts/init.sh. ALWAYS end your FINAL ANSWER with ONE line — pending count plus one command, no heading and no list of titles (those are one `lessonbook status` away, and a block repeated every wrap-up is one the human learns to skip). Silent at zero. Writing candidate_lessons.md is not asking; internal reasoning never reaches the user. A DETERMINATE reference IS a decision — if you just showed the list, "approved"/"all of them" means exactly that list, so promote it and echo the ids instead of re-asking. Never widen a named set; silence is never consent.
 license: MIT
 metadata:
-  version: "0.5.1"
+  version: "0.6.0"
   author: zhjai
   tags: "lessonbook, lessons, postmortem, proposal, review"
   related_skills: "correction-capture, resume-context"
@@ -40,7 +40,16 @@ The worker **proposes** lessons; it never promotes them. Promotion (candidate �
    lessonbook promote --where 'seen>=3'  # a predicate is a decision too — it prints the resolved set
    lessonbook promote --checklist        # 大积压:生成清单 → 你翻译 → 人类勾选 → --apply
    lessonbook unpromote <id>             # undo; the only revert that exists without git
+   lessonbook defer 4 --note "一次性"    # pass for now — STAYS pending, just marked
+   lessonbook undefer <id>               # clear that mark
    ```
+
+   **Passing on a candidate is not rejecting it.** `--apply` marks every unticked line as
+   passed-for-now and leaves it in the queue, because a lesson that looked like a one-off
+   can earn promotion later. `status` shows those as `(passed <date>)`, and when one has
+   **recurred since** it says so — `← passed 2026-08-06 at seen=1, now 3` — so a re-review
+   knows what changed without relying on the human's memory. Never delete a candidate to
+   make the queue shorter; that discards evidence the human may want later.
 
    **Checklist translation for non-English speakers.** `--checklist` generates an English checklist (because candidates were written in English). If the human's primary language is not English, Read the generated `state/promote_checklist.md`, translate every lesson title and text into their language (keep technical terms, preserve tick marks and line structure exactly), add a plain-language explanation after each technical translation (what went wrong and what to do, in everyday words, no jargon or label), then Write it back. Put original English in comments so no information is lost. This makes the decision informed — an unreadable checklist is an unreviewed one.
 
