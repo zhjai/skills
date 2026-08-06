@@ -3,7 +3,7 @@ name: lesson-propose
 description: Use at task wrap-up, after a mistake, or on a postmortem to turn the correction journal into review PROPOSALS — classify each candidate by target tier and write it up without self-approving. Use when wrapping up or when a correction should persist. The worker proposes, a human chooses. Never hand-write control/; use the bundled scripts/lessonbook (promote / unpromote / status) and scripts/init.sh. ALWAYS end your FINAL ANSWER with ONE line — pending count plus one command, no heading and no list of titles (those are one `lessonbook status` away, and a block repeated every wrap-up is one the human learns to skip). Silent at zero. Writing candidate_lessons.md is not asking; internal reasoning never reaches the user. A DETERMINATE reference IS a decision — if you just showed the list, "approved"/"all of them" means exactly that list, so promote it and echo the ids instead of re-asking. Never widen a named set; silence is never consent.
 license: MIT
 metadata:
-  version: "0.6.0"
+  version: "0.6.1"
   author: zhjai
   tags: "lessonbook, lessons, postmortem, proposal, review"
   related_skills: "correction-capture, resume-context"

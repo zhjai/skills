@@ -59,8 +59,14 @@ def load_candidates():
             lesson = fl.get("lesson", "").strip()
             if not lesson:
                 continue
-            date = head.split("—")[0].strip()
-            title = head.split("—", 1)[1].strip() if "—" in head else head.strip()
+            # Heading is either "## <date> — <title>" or just "## <title>". Most real
+            # candidates omit the date (measured: 111 of 123 in one project), and splitting
+            # unconditionally put the whole title into the date field of promoted lessons.
+            m = re.match(r"^\s*(\d{4}-\d{2}-\d{2})\s*[—–-]\s*(.+)$", head.strip())
+            if m:
+                date, title = m.group(1), m.group(2).strip()
+            else:
+                date, title = "", head.strip().lstrip("—–- ").strip()
             sid = hashlib.sha1(f"{task}|{title}|{lesson[:120]}".encode()).hexdigest()[:8]
             cands.append({
                 "sid": sid, "task": task, "title": title, "date": date, "tier": tier,
@@ -283,8 +289,8 @@ def write_lesson(c, who, when):
         f"# {c['title']}\n\n"
         f"- id: {c['sid']}\n"
         f"- promoted_from: {', '.join(tasks)}\n"
-        f"- candidate_date: {c['date']}\n"
-        f"- approved_by: {who}\n- approved_at: {when}\n"
+        + (f"- candidate_date: {c['date']}\n" if c["date"] else "")
+        + f"- approved_by: {who}\n- approved_at: {when}\n"
         f"- seen_in_tasks: {c['seen']}\n"
         + (f"- merged_candidate_ids: {', '.join(also)}\n" if also else "")
         + f"\n## Lesson\n\n{c['lesson']}\n\n## Applies when\n\n"
