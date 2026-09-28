@@ -1,7 +1,7 @@
 # Skills for Project Execution
 
-Curated agent skills for long-running projects: reviewed memory, adversarial review,
-plan sharpening, and async decisions for when you are not watching the run.
+Curated agent skills for project work: reviewed memory, plan sharpening, code and design
+review, public-repository documentation, and async decisions for when you are away.
 
 Every skill here is a **copy**, pinned to an upstream commit in [CHANGELOG.md](CHANGELOG.md).
 Nothing updates behind your back — sync when you choose to.
@@ -20,7 +20,7 @@ scaffolder, `grill-me` ships an agent policy.
 One skill only:
 
 ```bash
-npx skills add zhjai/skills/lesson-propose
+npx skills add zhjai/skills --skill lesson-propose
 ```
 
 ## Skills
@@ -55,10 +55,25 @@ but works standalone.
 
 | Skill | What it does |
 |---|---|
+| `deliberative-analysis` | Reframes a design decision, expands beyond obvious options, and identifies evidence that would change the recommendation |
 | `agent-arena` | Independent heterogeneous agents answer first, debate second; evidence over consensus, dissent preserved |
 
-Wants a second agent of a *different* family (Codex ↔ Claude Code, or an alternative
-backend). With only one available it degrades to solo red-team and says so.
+Use `deliberative-analysis` to decide how to frame a difficult choice; use `agent-arena`
+when independent reviewers or evidence checking will help. Arena wants a second agent of a
+different family (Codex ↔ Claude Code, or an alternative backend). With only one available
+it degrades to solo red-team and says so.
+
+### Public repository docs — [DeepWiki client](https://github.com/seflless/deepwiki)
+
+| Skill | What it does |
+|---|---|
+| `deepwiki` | Reads the table of contents and documentation for a public GitHub repository, or asks a question across repositories |
+
+The copied skill is maintained by [seflless](https://github.com/seflless/deepwiki) and its
+CLI 0.1.8 uses the public DeepWiki MCP service at [`mcp.deepwiki.com`](https://mcp.deepwiki.com/mcp).
+It is a community client, not a skill published by CognitionAI. Each command fetches the
+version-pinned CLI from npm at run time, so this skill also needs Node.js, `npx`, and npm
+registry access.
 
 ### Async decisions — [experiment-grill-feishu](https://github.com/zhjai/experiment-grill-feishu)
 
@@ -75,6 +90,9 @@ Needs a transport configured (agent harness, Feishu CLI, or webhook) — see its
   project root, not `$HOME`.
 - `lesson-propose`'s CLI needs `python3`.
 - `agent-arena` earns its keep only when a second agent CLI is callable.
+- `deepwiki` needs Node.js with `npx`, npm registry access, and a public GitHub repository
+  supported by DeepWiki. Its `ask` command sends the question to the public service; do not
+  include private code or secrets.
 - No vector store, no graph DB, no backend. Plain files that diff and review like code.
 
 ## License

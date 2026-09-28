@@ -4,6 +4,24 @@ Each entry pins the upstream commit every skill was copied from. This repo is a
 **snapshot**, not a live mirror — upstream changes land here only when explicitly synced,
 so you can test a skill set before adopting it.
 
+## 2026-09-29
+
+Added the `deliberative-analysis` companion from Agent Arena so the collection includes
+both skills in that repository. Added the `deepwiki` skill from `seflless/deepwiki`; it
+uses DeepWiki's public MCP service, while the skill and CLI client remain community
+maintained. The copied skill pins its runtime examples to CLI 0.1.8; `npx` still fetches
+that package from npm when a command runs. Each skill directory carries its own copied
+files; both added directories also carry their upstream MIT license.
+
+The `deepwiki` copy is based on `seflless/deepwiki@3ba9117` with local changes to pin the
+CLI examples to `@0.1.8`, remove a duplicated trigger, and state the runtime prerequisites
+and public-service privacy boundary.
+
+| Skill | Version/source revision | Source | Commit |
+|---|---|---|---|
+| `deliberative-analysis` | 0.1.2 | [agent-arena](https://github.com/zhjai/agent-arena) | `f31c2a9` |
+| `deepwiki` | skill unversioned; CLI 0.1.8 | [seflless/deepwiki](https://github.com/seflless/deepwiki) | `3ba9117` |
+
 ## 2026-08-05
 
 Initial collection. Skills are copied as real files, not symlinked to sibling checkouts.
